@@ -46,6 +46,13 @@ APP_NAME = os.environ.get("APP_NAME", "app")
 WEBAPP_URL = os.environ["WEBAPP_URL"].rstrip("/") + "/"
 GIFT_PRICE = int(os.environ.get("GIFT_PRICE", "50"))
 DB_PATH = os.environ.get("DB_PATH", "gifts.db")
+# Промокоды: PROMO_CODES="MANDARIN=0:100,FRIENDS=25" → код=цена в звёздах[:сколько раз всего можно использовать]
+PROMO = {}
+for _item in os.environ.get("PROMO_CODES", "").split(","):
+    if "=" in _item:
+        _code, _rest = _item.split("=", 1)
+        _price, _, _limit = _rest.partition(":")
+        PROMO[_code.strip().upper()] = (int(_price), int(_limit) if _limit else 0)
 
 CHARS = json.loads((Path(__file__).parent / "characters.json").read_text(encoding="utf-8"))
 
@@ -68,6 +75,10 @@ def init_db():
                 wish text, pred integer, paid integer default 0,
                 charge_id text, created text)"""
         )
+        cols = [r[1] for r in con.execute("pragma table_info(gifts)")]
+        if "promo" not in cols:
+            con.execute("alter table gifts add column promo text")
+        con.execute("create table if not exists promo_uses(code text, user integer, gift text)")
 
 
 def get_gift(gid):
@@ -152,6 +163,9 @@ async def paid(m: Message):
             "update gifts set paid=1, charge_id=? where id=?",
             (sp.telegram_payment_charge_id, gid),
         )
+        g = con.execute("select sender, promo from gifts where id=?", (gid,)).fetchone()
+        if g and g["promo"]:
+            con.execute("insert into promo_uses values(?,?,?)", (g["promo"], g["sender"], gid))
     await m.answer("Оплачено! Вернись в мини-апп и выбери, кому отправить сюрприз.")
 
 
@@ -174,6 +188,7 @@ class InvoiceIn(BaseModel):
     char: int
     name: str = Field(default="", max_length=40)
     wish: str = Field(default="", max_length=300)
+    promo: str = Field(default="", max_length=40)
 
 
 class GiftShareIn(BaseModel):
@@ -224,19 +239,34 @@ async def api_share(body: ShareIn):
 async def api_invoice(body: InvoiceIn):
     data = check_init_data(body.init_data)
     check_char(body.char)
+    price, code = GIFT_PRICE, body.promo.strip().upper()
+    if code:
+        if code not in PROMO:
+            raise HTTPException(400, "Такого промокода нет")
+        price, limit = PROMO[code]
+        with db() as con:
+            if con.execute("select 1 from promo_uses where code=? and user=?", (code, data.user.id)).fetchone():
+                raise HTTPException(400, "Ты уже использовал(а) этот промокод")
+            if limit and con.execute("select count(*) from promo_uses where code=?", (code,)).fetchone()[0] >= limit:
+                raise HTTPException(400, "Промокод закончился")
     gid = uuid.uuid4().hex[:12]
+    free = price <= 0
     with db() as con:
         con.execute(
-            "insert into gifts(id, sender, name, char, wish, pred, created) values(?,?,?,?,?,?,?)",
+            "insert into gifts(id, sender, name, char, wish, pred, created, promo, paid) values(?,?,?,?,?,?,?,?,?)",
             (gid, data.user.id, body.name.strip(), body.char, body.wish.strip(),
-             random.randrange(3), datetime.now(timezone.utc).isoformat()),
+             random.randrange(3), datetime.now(timezone.utc).isoformat(), code or None, int(free)),
         )
+        if free:
+            con.execute("insert into promo_uses values(?,?,?)", (code, data.user.id, gid))
+    if free:
+        return {"free": True, "gift_id": gid}
     link = await bot.create_invoice_link(
         title="Гадалка Мандаринка: персонаж для друга",
         description=f"Назначить другу персонажа «{CHARS[body.char]['name']}» с твоим пожеланием",
         payload=f"gift:{gid}",
         currency="XTR",
-        prices=[LabeledPrice(label="Сюрприз-предсказание", amount=GIFT_PRICE)],
+        prices=[LabeledPrice(label="Сюрприз-предсказание", amount=price)],
     )
     return {"link": link, "gift_id": gid}
 

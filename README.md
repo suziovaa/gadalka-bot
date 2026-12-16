@@ -27,6 +27,7 @@
    - `WEBAPP_URL` — адрес GitHub Pages из шага 2
    - `GIFT_PRICE` — цена подарка в звёздах (для теста поставь `1`)
    - `DB_PATH` — `/data/gifts.db`
+   - `PROMO_CODES` — промокоды через запятую: `КОД=цена[:лимит]`. Например `MANDARIN=0:100,FRIENDS=25` — MANDARIN бесплатно для первых 100 человек, FRIENDS за 25 звёзд без лимита. Каждый человек может использовать код один раз.
 3. Добавь Volume с путём `/data`, иначе база подарков сотрётся при каждом деплое.
 4. Settings → Networking → Generate Domain. Получишь адрес вида `https://xxx.up.railway.app`.
 5. Команда запуска уже в `Procfile`.
