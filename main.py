@@ -27,6 +27,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     InlineQueryResultPhoto,
     LabeledPrice,
+    MenuButtonWebApp,
     Message,
     PreCheckoutQuery,
     WebAppInfo,
@@ -183,6 +184,11 @@ class GiftShareIn(BaseModel):
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    try:
+        # Кнопка слева от поля ввода: сразу открывает мини-апп
+        await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="🔮 Погадать", web_app=WebAppInfo(url=WEBAPP_URL)))
+    except Exception as e:
+        log.warning("menu button not set: %s", e)
     task = asyncio.create_task(dp.start_polling(bot, handle_signals=False))
     yield
     task.cancel()
