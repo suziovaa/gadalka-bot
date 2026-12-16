@@ -1,0 +1,266 @@
+"""Бэкенд мини-аппа «Кто ты в 2027»: бот + небольшой API для шеринга и оплаты звёздами.
+
+Переменные окружения (задаются на Railway):
+  BOT_TOKEN     токен из @BotFather
+  BOT_USERNAME  username бота без @, например predskazanie2027_bot
+  APP_NAME      короткое имя мини-аппа из /newapp, например app
+  WEBAPP_URL    адрес сайта с index.html, например https://anna.github.io/tg2027/
+  GIFT_PRICE    цена подарка в звёздах (по умолчанию 50)
+  DB_PATH       путь к файлу базы (по умолчанию gifts.db)
+"""
+import asyncio
+import json
+import logging
+import os
+import random
+import sqlite3
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InlineQueryResultPhoto,
+    LabeledPrice,
+    Message,
+    PreCheckoutQuery,
+    WebAppInfo,
+)
+from aiogram.utils.web_app import safe_parse_webapp_init_data
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("tg2027")
+
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+BOT_USERNAME = os.environ["BOT_USERNAME"].lstrip("@")
+APP_NAME = os.environ.get("APP_NAME", "app")
+WEBAPP_URL = os.environ["WEBAPP_URL"].rstrip("/") + "/"
+GIFT_PRICE = int(os.environ.get("GIFT_PRICE", "50"))
+DB_PATH = os.environ.get("DB_PATH", "gifts.db")
+
+CHARS = json.loads((Path(__file__).parent / "characters.json").read_text(encoding="utf-8"))
+
+bot = Bot(BOT_TOKEN)
+dp = Dispatcher()
+
+
+# ---------- база подарков ----------
+def db():
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def init_db():
+    with db() as con:
+        con.execute(
+            """create table if not exists gifts(
+                id text primary key, sender integer, name text, char integer,
+                wish text, pred integer, paid integer default 0,
+                charge_id text, created text)"""
+        )
+
+
+def get_gift(gid):
+    with db() as con:
+        return con.execute("select * from gifts where id=?", (gid,)).fetchone()
+
+
+# ---------- помощники ----------
+def app_link(param: str) -> str:
+    return f"https://t.me/{BOT_USERNAME}/{APP_NAME}?startapp={param}"
+
+
+def card_url(char: int) -> str:
+    return f"{WEBAPP_URL}cards/c{char}.jpg"
+
+
+def button(text: str, url: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=text, url=url)]])
+
+
+def check_init_data(init_data: str):
+    try:
+        return safe_parse_webapp_init_data(BOT_TOKEN, init_data)
+    except ValueError:
+        raise HTTPException(401, "bad init data")
+
+
+def check_char(char: int):
+    if not 0 <= char < len(CHARS):
+        raise HTTPException(400, "bad character")
+
+
+async def prepare(user_id: int, char: int, caption: str, btn_text: str, btn_url: str) -> str:
+    result = InlineQueryResultPhoto(
+        id=uuid.uuid4().hex,
+        photo_url=card_url(char),
+        thumbnail_url=card_url(char),
+        caption=caption,
+        reply_markup=button(btn_text, btn_url),
+    )
+    prepared = await bot.save_prepared_inline_message(
+        user_id=user_id,
+        result=result,
+        allow_user_chats=True,
+        allow_group_chats=True,
+        allow_channel_chats=True,
+    )
+    return prepared.id
+
+
+# ---------- бот ----------
+@dp.message(CommandStart())
+async def start(m: Message):
+    await m.answer(
+        "Я Гадалка Мандаринка 🍊 Выбери 3 слова про свой 2026 — и я нагадаю, каким новогодним персонажем ты будешь в 2027.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="Узнать, кто я в 2027", web_app=WebAppInfo(url=WEBAPP_URL))]]
+        ),
+    )
+
+
+@dp.message(Command("paysupport"))
+async def paysupport(m: Message):
+    # Telegram требует от ботов с оплатой звёздами команду поддержки
+    await m.answer("Если с оплатой что-то пошло не так, напиши сюда, что случилось, — разберёмся и вернём звёзды.")
+
+
+@dp.pre_checkout_query()
+async def pre_checkout(q: PreCheckoutQuery):
+    gid = q.invoice_payload.removeprefix("gift:")
+    g = get_gift(gid)
+    ok = bool(g) and not g["paid"]
+    await q.answer(ok=ok, error_message=None if ok else "Этот подарок уже оплачен или не найден.")
+
+
+@dp.message(F.successful_payment)
+async def paid(m: Message):
+    sp = m.successful_payment
+    gid = sp.invoice_payload.removeprefix("gift:")
+    with db() as con:
+        con.execute(
+            "update gifts set paid=1, charge_id=? where id=?",
+            (sp.telegram_payment_charge_id, gid),
+        )
+    await m.answer("Оплачено! Вернись в мини-апп и выбери, кому отправить сюрприз.")
+
+
+@dp.message(F.refunded_payment)
+async def refunded(m: Message):
+    gid = m.refunded_payment.invoice_payload.removeprefix("gift:")
+    with db() as con:
+        con.execute("update gifts set paid=0 where id=?", (gid,))
+
+
+# ---------- API для мини-аппа ----------
+class ShareIn(BaseModel):
+    init_data: str
+    char: int
+    pred: int = Field(ge=0, le=2)
+
+
+class InvoiceIn(BaseModel):
+    init_data: str
+    char: int
+    name: str = Field(default="", max_length=40)
+    wish: str = Field(default="", max_length=300)
+
+
+class GiftShareIn(BaseModel):
+    init_data: str
+    gift_id: str
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    task = asyncio.create_task(dp.start_polling(bot, handle_signals=False))
+    yield
+    task.cancel()
+    await bot.session.close()
+
+
+app = FastAPI(lifespan=lifespan)
+_origin = urlparse(WEBAPP_URL)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[f"{_origin.scheme}://{_origin.netloc}"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
+
+
+@app.get("/")
+async def health():
+    return {"ok": True}
+
+
+@app.post("/api/share")
+async def api_share(body: ShareIn):
+    data = check_init_data(body.init_data)
+    check_char(body.char)
+    c = CHARS[body.char]
+    caption = f"Гадалка Мандаринка нагадала: в 2027 я — {c['name']}!\n\n{c['predictions'][body.pred]}\n\nА кто ты?"
+    pid = await prepare(data.user.id, body.char, caption, "Узнать, кто я в 2027", app_link(f"r_{data.user.id}"))
+    return {"id": pid}
+
+
+@app.post("/api/invoice")
+async def api_invoice(body: InvoiceIn):
+    data = check_init_data(body.init_data)
+    check_char(body.char)
+    gid = uuid.uuid4().hex[:12]
+    with db() as con:
+        con.execute(
+            "insert into gifts(id, sender, name, char, wish, pred, created) values(?,?,?,?,?,?,?)",
+            (gid, data.user.id, body.name.strip(), body.char, body.wish.strip(),
+             random.randrange(3), datetime.now(timezone.utc).isoformat()),
+        )
+    link = await bot.create_invoice_link(
+        title="Гадалка Мандаринка: персонаж для друга",
+        description=f"Назначить другу персонажа «{CHARS[body.char]['name']}» с твоим пожеланием",
+        payload=f"gift:{gid}",
+        currency="XTR",
+        prices=[LabeledPrice(label="Сюрприз-предсказание", amount=GIFT_PRICE)],
+    )
+    return {"link": link, "gift_id": gid}
+
+
+@app.post("/api/gift_share")
+async def api_gift_share(body: GiftShareIn):
+    data = check_init_data(body.init_data)
+    g = get_gift(body.gift_id)
+    if not g or g["sender"] != data.user.id:
+        raise HTTPException(404, "gift not found")
+    # Сообщение об оплате может прийти боту на пару секунд позже, чем мини-апп узнает о ней
+    for _ in range(20):
+        if g["paid"]:
+            break
+        await asyncio.sleep(0.5)
+        g = get_gift(body.gift_id)
+    if not g["paid"]:
+        raise HTTPException(402, "not paid yet")
+    c = CHARS[g["char"]]
+    lead = f"{g['name']}, Гадалка Мандаринка нагадала:" if g["name"] else "Гадалка Мандаринка нагадала:"
+    caption = f"{lead} в 2027 ты — {c['name']}!\n\n{c['predictions'][g['pred']]}"
+    if g["wish"]:
+        caption += f"\n\nПожелание: {g['wish']}"
+    pid = await prepare(data.user.id, g["char"], caption, "А кто я на самом деле?", app_link(f"g_{g['id']}"))
+    return {"id": pid, "char": g["char"], "pred": g["pred"], "name": g["name"], "wish": g["wish"]}
+
+
+@app.get("/api/gift/{gid}")
+async def api_gift(gid: str):
+    g = get_gift(gid)
+    if not g or not g["paid"]:
+        raise HTTPException(404, "gift not found")
+    return {"char": g["char"], "pred": g["pred"], "name": g["name"], "wish": g["wish"]}
