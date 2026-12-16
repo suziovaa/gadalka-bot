@@ -48,11 +48,18 @@ GIFT_PRICE = int(os.environ.get("GIFT_PRICE", "50"))
 DB_PATH = os.environ.get("DB_PATH", "gifts.db")
 # Промокоды: PROMO_CODES="MANDARIN=0:100,FRIENDS=25" → код=цена в звёздах[:сколько раз всего можно использовать]
 PROMO = {}
-for _item in os.environ.get("PROMO_CODES", "").split(","):
-    if "=" in _item:
+_raw = os.environ.get("PROMO_CODES", "").strip()
+if _raw.upper().startswith("PROMO_CODES="):
+    _raw = _raw.split("=", 1)[1]
+for _item in _raw.replace(";", ",").split(","):
+    try:
         _code, _rest = _item.split("=", 1)
-        _price, _, _limit = _rest.partition(":")
-        PROMO[_code.strip().upper()] = (int(_price), int(_limit) if _limit else 0)
+        _price, _, _limit = _rest.strip().partition(":")
+        PROMO[_code.strip().upper()] = (int(_price), int(_limit) if _limit.strip() else 0)
+    except ValueError:
+        if _item.strip():
+            logging.warning("skip bad promo entry: %r", _item)
+logging.info("promo codes loaded: %s", list(PROMO))
 
 CHARS = json.loads((Path(__file__).parent / "characters.json").read_text(encoding="utf-8"))
 
