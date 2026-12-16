@@ -46,7 +46,7 @@ APP_NAME = os.environ.get("APP_NAME", "app")
 WEBAPP_URL = os.environ["WEBAPP_URL"].rstrip("/") + "/"
 GIFT_PRICE = int(os.environ.get("GIFT_PRICE", "50"))
 DB_PATH = os.environ.get("DB_PATH", "gifts.db")
-# Промокоды: PROMO_CODES="MANDARIN=0:100,FRIENDS=25" → код=цена в звёздах[:сколько раз всего можно использовать]
+# Промокоды: PROMO_CODES="MANDARIN=0:0:10,FRIENDS=25" → код=цена[:лимит на всех (0 — без лимита)[:раз на одного человека (по умолчанию 1)]]
 PROMO = {}
 _raw = os.environ.get("PROMO_CODES", "").strip()
 if _raw.upper().startswith("PROMO_CODES="):
@@ -54,8 +54,11 @@ if _raw.upper().startswith("PROMO_CODES="):
 for _item in _raw.replace(";", ",").split(","):
     try:
         _code, _rest = _item.split("=", 1)
-        _price, _, _limit = _rest.strip().partition(":")
-        PROMO[_code.strip().upper()] = (int(_price), int(_limit) if _limit.strip() else 0)
+        _parts = [p.strip() for p in _rest.split(":")]
+        _price = int(_parts[0])
+        _total = int(_parts[1]) if len(_parts) > 1 and _parts[1] else 0
+        _per_user = int(_parts[2]) if len(_parts) > 2 and _parts[2] else 1
+        PROMO[_code.strip().upper()] = (_price, _total, _per_user)
     except ValueError:
         if _item.strip():
             logging.warning("skip bad promo entry: %r", _item)
@@ -250,11 +253,12 @@ async def api_invoice(body: InvoiceIn):
     if code:
         if code not in PROMO:
             raise HTTPException(400, "Такого промокода нет")
-        price, limit = PROMO[code]
+        price, total, per_user = PROMO[code]
         with db() as con:
-            if con.execute("select 1 from promo_uses where code=? and user=?", (code, data.user.id)).fetchone():
-                raise HTTPException(400, "Ты уже использовал(а) этот промокод")
-            if limit and con.execute("select count(*) from promo_uses where code=?", (code,)).fetchone()[0] >= limit:
+            mine = con.execute("select count(*) from promo_uses where code=? and user=?", (code, data.user.id)).fetchone()[0]
+            if mine >= per_user:
+                raise HTTPException(400, "Ты уже использовал(а) этот промокод" if per_user == 1 else f"По этому промокоду у тебя уже {per_user} отправок — это максимум")
+            if total and con.execute("select count(*) from promo_uses where code=?", (code,)).fetchone()[0] >= total:
                 raise HTTPException(400, "Промокод закончился")
     gid = uuid.uuid4().hex[:12]
     free = price <= 0
