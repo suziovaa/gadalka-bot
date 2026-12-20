@@ -16,7 +16,7 @@ import random
 import sqlite3
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -46,6 +46,8 @@ APP_NAME = os.environ.get("APP_NAME", "app")
 WEBAPP_URL = os.environ["WEBAPP_URL"].rstrip("/") + "/"
 GIFT_PRICE = int(os.environ.get("GIFT_PRICE", "50"))
 DB_PATH = os.environ.get("DB_PATH", "gifts.db")
+# Кто может смотреть /stats: Telegram id через запятую (узнать свой — командой /myid)
+ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
 # Промокоды: PROMO_CODES="MANDARIN=0:0:10,FRIENDS=25" → код=цена[:лимит на всех (0 — без лимита)[:раз на одного человека (по умолчанию 1)]]
 PROMO = {}
 _raw = os.environ.get("PROMO_CODES", "").strip()
@@ -89,6 +91,13 @@ def init_db():
         if "promo" not in cols:
             con.execute("alter table gifts add column promo text")
         con.execute("create table if not exists promo_uses(code text, user integer, gift text)")
+        con.execute("create table if not exists events(ts text, user integer, event text, data text)")
+
+
+def log_event(user, event, data=""):
+    with db() as con:
+        con.execute("insert into events values(?,?,?,?)",
+                    (datetime.now(timezone.utc).isoformat(), user, event, str(data)[:200]))
 
 
 def get_gift(gid):
@@ -156,6 +165,49 @@ async def paysupport(m: Message):
     await m.answer("Если с оплатой что-то пошло не так, напиши сюда, что случилось, — разберёмся и вернём звёзды.")
 
 
+@dp.message(Command("myid"))
+async def myid(m: Message):
+    await m.answer(f"Твой Telegram id: {m.from_user.id}")
+
+
+FUNNEL = [("open", "Открыли мини-апп"), ("words", "Выбрали 3 слова"), ("share", "Нажали «Поделиться»"),
+          ("story", "Нажали «В сторис»"), ("gift_open", "Открыли «Назначить другу»"),
+          ("gift_pay", "Нажали «Отправить» в подарке"), ("paid", "Оплатили звёздами")]
+DOORS = [("wallpaper", "Обои-талисман"), ("stickers", "Стикерпак"), ("company", "Гадание для компании")]
+
+
+def stats_text(since=None):
+    where, args = ("where ts >= ?", (since,)) if since else ("", ())
+    with db() as con:
+        def users(ev, extra=""):
+            return con.execute(f"select count(distinct user) from events {where + (' and ' if where else 'where ')}event=? {extra}",
+                               args + (ev,)).fetchone()[0]
+        lines = [f"{label}: {users(ev)}" for ev, label in FUNNEL]
+        stars = con.execute(f"select coalesce(sum(cast(data as integer)),0) from events {where + (' and ' if where else 'where ')}event='paid'", args).fetchone()[0]
+        lines.append(f"Звёзд получено: {stars}")
+        lines.append("")
+        lines.append("Фейковые двери (нажали / просят сообщить):")
+        for key, label in DOORS:
+            clicks = users("door", f"and data='{key}'")
+            notify = users("door_notify", f"and data='{key}'")
+            lines.append(f"  {label}: {clicks} / {notify}")
+        top = con.execute(f"select data, count(*) c from events {where + (' and ' if where else 'where ')}event='result' group by data order by c desc limit 5", args).fetchall()
+    if top:
+        lines.append("")
+        lines.append("Чаще всего выпадает:")
+        lines += [f"  {CHARS[int(r['data'])]['name'] if r['data'].isdigit() and int(r['data']) < len(CHARS) else r['data']}: {r['c']}" for r in top]
+    return "\n".join(lines)
+
+
+@dp.message(Command("stats"))
+async def stats(m: Message):
+    if m.from_user.id not in ADMIN_IDS:
+        return
+    day = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    await m.answer("📊 За последние 24 часа (уникальные люди)\n\n" + stats_text(day)
+                   + "\n\n— — —\n\n📈 За всё время\n\n" + stats_text())
+
+
 @dp.pre_checkout_query()
 async def pre_checkout(q: PreCheckoutQuery):
     gid = q.invoice_payload.removeprefix("gift:")
@@ -176,6 +228,7 @@ async def paid(m: Message):
         g = con.execute("select sender, promo from gifts where id=?", (gid,)).fetchone()
         if g and g["promo"]:
             con.execute("insert into promo_uses values(?,?,?)", (g["promo"], g["sender"], gid))
+    log_event(m.from_user.id, "paid", sp.total_amount)
     await m.answer("Оплачено! Вернись в мини-апп и выбери, кому отправить сюрприз.")
 
 
@@ -199,6 +252,15 @@ class InvoiceIn(BaseModel):
     name: str = Field(default="", max_length=40)
     wish: str = Field(default="", max_length=300)
     promo: str = Field(default="", max_length=40)
+
+
+class EventIn(BaseModel):
+    init_data: str
+    event: str = Field(max_length=30)
+    data: str = Field(default="", max_length=100)
+
+
+ALLOWED_EVENTS = {"open", "words", "result", "share", "story", "again", "gift_open", "gift_pay", "door", "door_notify"}
 
 
 class GiftShareIn(BaseModel):
@@ -232,6 +294,15 @@ app.add_middleware(
 
 @app.get("/")
 async def health():
+    return {"ok": True}
+
+
+@app.post("/api/event")
+async def api_event(body: EventIn):
+    if body.event not in ALLOWED_EVENTS:
+        raise HTTPException(400, "unknown event")
+    data = check_init_data(body.init_data)
+    log_event(data.user.id, body.event, body.data)
     return {"ok": True}
 
 
