@@ -192,6 +192,11 @@ def stats_text(since=None):
             notify = users("door_notify", f"and data='{key}'")
             lines.append(f"  {label}: {clicks} / {notify}")
         top = con.execute(f"select data, count(*) c from events {where + (' and ' if where else 'where ')}event='result' group by data order by c desc limit 5", args).fetchall()
+        src = con.execute(f"select case when data like 'r\\_%' escape '\\' or data like 'g\\_%' escape '\\' then 'от друзей (поделились)' when data='' then 'напрямую / из бота' else data end s, count(distinct user) c from events {where + (' and ' if where else 'where ')}event='open' group by s order by c desc limit 12", args).fetchall()
+    if src:
+        lines.append("")
+        lines.append("Откуда пришли (по меткам ссылки):")
+        lines += [f"  {r['s']}: {r['c']}" for r in src]
     if top:
         lines.append("")
         lines.append("Чаще всего выпадает:")
