@@ -5,7 +5,7 @@
   BOT_USERNAME  username бота без @, например predskazanie2027_bot
   APP_NAME      короткое имя мини-аппа из /newapp, например app
   WEBAPP_URL    адрес сайта с index.html, например https://anna.github.io/tg2027/
-  GIFT_PRICE    цена подарка в звёздах (по умолчанию 50)
+  GIFT_PRICE    цена подарка в звёздах (по умолчанию 10)
   DB_PATH       путь к файлу базы (по умолчанию gifts.db)
 """
 import asyncio
@@ -44,7 +44,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 BOT_USERNAME = os.environ["BOT_USERNAME"].lstrip("@")
 APP_NAME = os.environ.get("APP_NAME", "app")
 WEBAPP_URL = os.environ["WEBAPP_URL"].rstrip("/") + "/"
-GIFT_PRICE = int(os.environ.get("GIFT_PRICE", "50"))
+GIFT_PRICE = int(os.environ.get("GIFT_PRICE", "10"))
 DB_PATH = os.environ.get("DB_PATH", "gifts.db")
 # Кто может смотреть /stats: Telegram id через запятую (узнать свой — командой /myid)
 ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x.isdigit()}
